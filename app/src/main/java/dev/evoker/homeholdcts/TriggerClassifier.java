@@ -11,8 +11,16 @@ final class TriggerClassifier {
     private long lastPowerMarker = -1L;
     private long lastVoiceMarker = -1L;
 
+    // ColorOS 17 routes the navigation handle through ColorDirectService.
+    private static boolean isDirectHomeGesture(String line) {
+        return line.startsWith("ActivityManager: Unable to start service Intent {")
+                && line.contains("act=com.coloros.directui.InvokeEntranceService ")
+                && line.contains("pkg=com.coloros.colordirectservice ")
+                && line.contains("} U=0: not found");
+    }
+
     static boolean isCandidateLine(String line) {
-        return line != null && (line.contains("Detect long press KEYCODE_POWER")
+        return line != null && (isDirectHomeGesture(line) || line.contains("Detect long press KEYCODE_POWER")
                 || line.contains("PowerKey:onLongPress")
                 || line.contains("wakeUpSpeechAssist caller_package: com.oplus.ovoicemanager.wakeup")
                 || (line.contains("act=heytap.intent.action.ACTIVATE_SPEECH_ASSIST")
@@ -27,18 +35,19 @@ final class TriggerClassifier {
         }
         boolean power = line.contains("Detect long press KEYCODE_POWER")
                 || line.contains("PowerKey:onLongPress");
+        boolean directHome = isDirectHomeGesture(line);
         if (power) lastPowerMarker = now;
-        else if (!line.contains("act=heytap.intent.action.ACTIVATE_SPEECH_ASSIST")
-                || !line.contains("cmp=com.heytap.speechassist/.core.SpeechService")) {
+        else if (!directHome && (!line.contains("act=heytap.intent.action.ACTIVATE_SPEECH_ASSIST")
+                || !line.contains("cmp=com.heytap.speechassist/.core.SpeechService"))) {
             return Source.NONE;
         }
 
-        boolean voice = !power && recent(lastVoiceMarker, now, VOICE_WAKE_MARKER_WINDOW_MS);
+        boolean voice = !power && !directHome && recent(lastVoiceMarker, now, VOICE_WAKE_MARKER_WINDOW_MS);
         if (voice) lastVoiceMarker = -1L;
         // Only an accepted activation moves the cooldown. Duplicate OEM markers
         // and the following speech-service attempt must never schedule another.
         if (recent(lastTrigger, now, DEBOUNCE_MS - 1L)) return Source.NONE;
-        if (!power && !voice && recent(lastPowerMarker, now, POWER_MARKER_WINDOW_MS)) {
+        if (!power && !voice && !directHome && recent(lastPowerMarker, now, POWER_MARKER_WINDOW_MS)) {
             return Source.NONE;
         }
         lastTrigger = now;
