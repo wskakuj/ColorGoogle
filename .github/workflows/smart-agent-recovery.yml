@@ -5,11 +5,17 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: colorgoogle-16-3-1-release
+  cancel-in-progress: false
 jobs:
   verify:
+    if: github.ref == 'refs/heads/fix/coloros17-smart-recovery-16.3.1'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -26,34 +32,78 @@ jobs:
         with:
           name: ColorGoogle-16.3.1-test-reports
           path: app/build/reports/tests/
-      - name: Verify release signer and build only with existing credentials
-        if: success()
+      - name: Build and verify signed APK
         env:
-          MTA_KEYSTORE_B64: ${{ secrets.MTA_KEYSTORE_B64 }}
+          MTA_KEYSTORE_BASE64: ${{ secrets.MTA_KEYSTORE_BASE64 }}
           MTA_STORE_PASSWORD: ${{ secrets.MTA_STORE_PASSWORD }}
           MTA_KEY_ALIAS: ${{ secrets.MTA_KEY_ALIAS }}
           MTA_KEY_PASSWORD: ${{ secrets.MTA_KEY_PASSWORD }}
           EXPECTED_SIGNER: ${{ secrets.MTA_EXPECTED_SIGNER_SHA256 }}
         run: |
-          set -eu
-          if [ -z "$MTA_KEYSTORE_B64" ] || [ -z "$MTA_STORE_PASSWORD" ] || [ -z "$MTA_KEY_ALIAS" ] || [ -z "$MTA_KEY_PASSWORD" ] || [ -z "$EXPECTED_SIGNER" ]; then
-            echo "Release signing skipped: original signing credentials and installed APK certificate fingerprint required."
-            exit 0
-          fi
+          set -euo pipefail
+          for name in MTA_KEYSTORE_BASE64 MTA_STORE_PASSWORD MTA_KEY_ALIAS MTA_KEY_PASSWORD; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Missing required repository secret: $name"
+              exit 1
+            fi
+          done
+          umask 077
           export MTA_KEYSTORE="$RUNNER_TEMP/colorgoogle-release.jks"
-          trap 'rm -f "$MTA_KEYSTORE"' EXIT
-          printf '%s' "$MTA_KEYSTORE_B64" | base64 --decode > "$MTA_KEYSTORE"
-          chmod 600 "$MTA_KEYSTORE"
+          cert="$RUNNER_TEMP/colorgoogle-release.der"
+          trap 'rm -f -- "$MTA_KEYSTORE" "$cert"' EXIT
+          printf '%s' "$MTA_KEYSTORE_BASE64" | base64 --decode > "$MTA_KEYSTORE"
+          unset MTA_KEYSTORE_BASE64
+          keytool -exportcert -keystore "$MTA_KEYSTORE" -alias "$MTA_KEY_ALIAS" -storepass:env MTA_STORE_PASSWORD -file "$cert"
+          expected=$(sha256sum "$cert" | cut -d ' ' -f1)
+          if [ -n "$EXPECTED_SIGNER" ]; then
+            pinned=$(printf '%s' "$EXPECTED_SIGNER" | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')
+            test "$expected" = "$pinned"
+          fi
           bash gradlew --no-daemon :app:assembleRelease
           apk=app/build/outputs/apk/release/app-release.apk
-          actual=$("$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$apk" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | tr '[:upper:]' '[:lower:]')
-          expected=$(printf '%s' "$EXPECTED_SIGNER" | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          "$tools/apksigner" verify --verbose --print-certs "$apk" > "$RUNNER_TEMP/colorgoogle-apk-verification.txt"
+          actual=$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' "$RUNNER_TEMP/colorgoogle-apk-verification.txt" | tr '[:upper:]' '[:lower:]')
           test -n "$actual" && test "$actual" = "$expected"
+          grep -F 'Verified using v3 scheme (APK Signature Scheme v3): true' "$RUNNER_TEMP/colorgoogle-apk-verification.txt"
+          "$tools/aapt" dump badging "$apk" | sed -n '1p' | grep -F "package: name='dev.evoker.homeholdcts' versionCode='16030100' versionName='16.3.1'"
           mkdir -p verified-release
           cp "$apk" verified-release/ColorGoogle-16.3.1.apk
+          cp tools/activate-agent.sh verified-release/activate-agent.sh
+          printf '%s\n' "$actual" > verified-release/signer-sha256.txt
+          (cd verified-release && sha256sum ColorGoogle-16.3.1.apk activate-agent.sh > SHA256SUMS.txt)
+          echo "Verified release signer SHA-256: $actual"
       - name: Upload signer-verified APK
         uses: actions/upload-artifact@v4
         with:
           name: ColorGoogle-16.3.1-signer-verified
           path: verified-release/
-          if-no-files-found: ignore
+          if-no-files-found: error
+  publish:
+    needs: verify
+    if: github.ref == 'refs/heads/fix/coloros17-smart-recovery-16.3.1'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ColorGoogle-16.3.1-signer-verified
+          path: verified-release
+      - name: Publish signed pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd verified-release
+          sha256sum -c SHA256SUMS.txt
+          tag="colorgoogle-v16.3.1"
+          if gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then
+            echo "Release already exists; refusing to overwrite its files."
+            exit 0
+          fi
+          gh release create "$tag" ColorGoogle-16.3.1.apk SHA256SUMS.txt signer-sha256.txt activate-agent.sh \
+            --repo "$GH_REPO" --target "$GITHUB_SHA" --prerelease \
+            --title "ColorGoogle 16.3.1 — Smart Agent Recovery" \
+            --notes "Signed fork build based on 16.3.0. Unit tests, build and APK signature verification passed. Smart session recovery, bounded retry, wireless rediscovery and persistent diagnostics. First installation over upstream requires a fresh install because the certificate differs: back up the original APK and record settings first. Re-pair Wireless ADB. Device validation (48h, navbar, Bluetooth, reboot) is pending; see docs/SMART-AGENT-RECOVERY.md. No changes to ColorOS or bootloader."

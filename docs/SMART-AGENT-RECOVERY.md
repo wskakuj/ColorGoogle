@@ -19,11 +19,45 @@ app id, agent IPC, Power/CTS routing, Bluetooth and GeminiWake 0.4.6 remain unch
 - Device acceptance still required: 48h screen-off, reboot, Wi-Fi disconnect/reconnect,
   Hey Google, Power/CTS, navbar gesture (experimental), and car Bluetooth.
 
-## Signing and rollback
-Original 16.3.0 remains untouched; pre-existing branch is pinned at
-2f8b9434368e0d3eb7bf1bff3cd6b3cac30befa4. Back up the installed APK before upgrading.
-Do not uninstall the current app or install a debug-signature build to test an upgrade.
-Android requires a matching signing certificate; the workflow only emits a release
-artifact if the configured existing signer matches the installed APK's SHA-256 fingerprint.
-The workflow requires the existing private key via repository secrets, never committed.
-No release is claimed until build, signature verification and device test results exist.
+## Signing, first-install migration and rollback
+
+This fork uses a new, owner-controlled signing key. The upstream 16.3.0 APK cannot be
+updated in place with a different signature. Future versions signed by the same
+owner key can be updated normally without clearing app data.
+
+CI builds and tests the source before signing. It verifies APK signature v3 and
+compares the APK certificate SHA-256 with the certificate exported from the
+configured keystore. For extra protection on future releases, pin that public
+fingerprint using the optional repository secret MTA_EXPECTED_SIGNER_SHA256.
+The private key must remain outside source control. The required repository
+secrets are MTA_KEYSTORE_BASE64, MTA_STORE_PASSWORD, MTA_KEY_ALIAS and MTA_KEY_PASSWORD.
+The release provides an APK, SHA256SUMS.txt, signer-sha256.txt and activate-agent.sh.
+This is a pre-release until device acceptance is complete.
+
+### Migration checklist (manual; only when the signed release is available)
+
+1. Verify SHA-256 of your download and compare signer-sha256.txt with your local
+   signing key certificate. Keep the original upstream APK and its SHA-256.
+2. Record current app options and battery/permissions settings. Private app data
+   and Wireless ADB pairing are not backed up by copying the APK. The manifest
+   disables Android backup. Do not remove GeminiWake or modify system settings.
+3. Disable the old ColorGoogle watcher/desktop search and stop its shell agent
+   via the shell-only desktopsearch provider; verify that the agent exits.
+4. Only then uninstall ColorGoogle and install the new APK. Open it and complete
+   the setup and permissions checklist. Restore the original app options.
+5. Restore the READ_LOGS grant if requested; restore battery exception and
+   ColorOS background/autostart options. Follow the in-app agent activation
+   instructions or run the supplied activate-agent.sh on Android through adb shell.
+   Re-pair Wireless ADB using the app and turn its auto-recovery back on.
+6. Verify agent status (enabled and wakeActive according to chosen options),
+   GeminiWake, Hey Google, Power/CTS, desktop search, reboot, Wi-Fi recovery,
+   navbar and car Bluetooth. Compare 48h battery and stability.
+
+### Rollback
+
+If migration fails, stop the fork watcher/desktop search and shell agent,
+uninstall the fork and reinstall the saved upstream APK (16.3.0).
+Both packages use the same application ID, but different signing keys.
+Manually restore the original permissions, settings and Wireless ADB pairing,
+then use the original 16.3.0 agent activation procedure. Do not use a factory
+reset, bootloader unlock, root or system modification.
