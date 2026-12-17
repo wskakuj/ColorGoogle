@@ -33,14 +33,34 @@ final class WirelessRecovery {
     private boolean running, registered, pairingMode;
     private volatile int generation;
     private int port;
+    private Network lastNetwork;
+    private int discoveryFailures;
+    private volatile String session = "UNKNOWN";
     private NsdManager.DiscoveryListener discovery;
+    private final Runnable discoveryTimeout = this::discoveryExpired;
     private final Runnable retry = this::evaluate;
     private final ConnectivityManager.NetworkCallback network = new ConnectivityManager.NetworkCallback() {
-        @Override public void onAvailable(Network n) { main.post(() -> { retries.reset(); evaluate(); }); }
-        @Override public void onLost(Network n) { main.post(WirelessRecovery.this::evaluate); }
+        @Override public void onAvailable(Network n) { main.post(() -> {
+            if (!n.equals(lastNetwork)) {
+                lastNetwork = n; retries.reset(); discoveryFailures = 0;
+                if (!pairingMode) stopDiscovery();
+            }
+            evaluate();
+        }); }
+        @Override public void onLost(Network n) { main.post(() -> {
+            if (n.equals(lastNetwork)) {
+                lastNetwork = null;
+                if (!pairingMode) stopDiscovery();
+            }
+            evaluate();
+        }); }
     };
     private final ContentObserver adbSetting = new ContentObserver(main) {
-        @Override public void onChange(boolean selfChange) { retries.reset(); evaluate(); }
+        @Override public void onChange(boolean selfChange) {
+            retries.reset(); discoveryFailures = 0;
+            if (!pairingMode) stopDiscovery();
+            evaluate();
+        }
     };
 
     private WirelessRecovery(Context context) {
@@ -56,7 +76,11 @@ final class WirelessRecovery {
                     case "enable":
                         prefs.edit().putBoolean("enabled", copy.getBoolean("enabled")).apply();
                         cancelAttempt(); retries.reset(); evaluate(); break;
-                    case "retry": retries.reset(); evaluate(); break;
+                    case "retry":
+                        retries.reset(); discoveryFailures = 0;
+                        if (!pairingMode) stopDiscovery();
+                        HomeHoldService.adbSessionRetryRequested();
+                        evaluate(); break;
                     case "prepare_pair":
                         if (busy) break;
                         stopDiscovery(); pairingMode = true;
@@ -82,12 +106,43 @@ final class WirelessRecovery {
         out.putBoolean("busy", busy);
         out.putString("status", status);
         out.putInt("recoveries", prefs.getInt("recoveries", 0));
+        out.putString("session", session);
+        out.putString("lastSessionError", prefs.getString("lastSessionError", ""));
+        out.putLong("lastSessionChange", prefs.getLong("lastSessionChange", 0));
+        out.putInt("sessionLosses", prefs.getInt("sessionLosses", 0));
+        out.putString("lastRecoveryError", prefs.getString("lastRecoveryError", ""));
+        out.putLong("lastRecoveryAttempt", prefs.getLong("lastRecoveryAttempt", 0));
         return out;
     }
     void watcherRunning(boolean value) {
-        main.post(() -> { running = value; if (!value) cancelAttempt(); evaluate(); });
+        main.post(() -> {
+            running = value;
+            if (!value) { session = "STOPPED"; cancelAttempt(); }
+            evaluate();
+        });
     }
-    void agentChanged() { main.post(this::evaluate); }
+    void agentChanged() { main.post(() -> {
+        if (!online()) session = "UNKNOWN";
+        evaluate();
+    }); }
+    void sessionState(String value, String reason) {
+        main.post(() -> {
+            if (!running) return;
+            if (!value.equals(session)) {
+                SharedPreferences.Editor edit = prefs.edit()
+                        .putLong("lastSessionChange", System.currentTimeMillis());
+                if ("NEEDS_RECONNECT".equals(value)) {
+                    edit.putInt("sessionLosses", prefs.getInt("sessionLosses", 0) + 1)
+                        .putString("lastSessionError", reason == null ? "" :
+                                reason.substring(0, Math.min(256, reason.length())));
+                }
+                edit.apply();
+                Log.i(TAG, "SESSION_" + value);
+            }
+            session = value;
+            evaluate();
+        });
+    }
     private boolean online() {
         IDesktopSearchAgent agent = WakeLogBridge.agent;
         return agent != null && agent.asBinder().isBinderAlive();
@@ -117,7 +172,12 @@ final class WirelessRecovery {
         }
         if (busy) return;
         if (!prefs.getBoolean("paired", false)) { stopDiscovery(); setStatus("Pair with wireless debugging first"); return; }
-        if (online()) { retries.reset(); stopDiscovery(); setStatus("Agent connected · Automatic recovery ready"); return; }
+        if (online()) {
+            retries.reset(); discoveryFailures = 0; stopDiscovery();
+            setStatus("ACTIVE".equals(session) ? "Agent connected · Wake logs verified · Automatic recovery ready"
+                    : "Agent attached · Wake logs " + ("NEEDS_RECONNECT".equals(session) ? "recovering" : "not yet verified"));
+            return;
+        }
         if (Settings.Global.getInt(context.getContentResolver(), "adb_wifi_enabled", 0) != 1) {
             stopDiscovery(); setStatus("Agent stopped; enable system wireless debugging"); return;
         }
@@ -128,8 +188,8 @@ final class WirelessRecovery {
         }
         if (discovery == null) startDiscovery();
         if (port == 0) { setStatus("Discovering local wireless ADB; keep wireless debugging enabled"); return; }
-        if (retries.exhausted()) { setStatus("Recovery failed 3 times. Check pairing, then tap Retry recovery."); return; }
         if (!retries.begin(SystemClock.elapsedRealtime())) {
+            setStatus("Agent unavailable; next recovery in " + (retries.delay(SystemClock.elapsedRealtime()) / 1000 + 1) + " s");
             main.postDelayed(retry, retries.delay(SystemClock.elapsedRealtime())); return;
         }
         restore(port);
@@ -141,7 +201,15 @@ final class WirelessRecovery {
             @Override public void onDiscoveryStopped(String type) { }
             @Override public void onStopDiscoveryFailed(String type, int error) { Log.w(TAG, "Discovery stop " + error); }
             @Override public void onStartDiscoveryFailed(String type, int error) {
-                main.post(() -> { if (discovery == this) { discovery = null; setStatus("Wireless ADB discovery failed: " + error + "; please retry"); } });
+                main.post(() -> {
+                    if (discovery == this) {
+                        if (forPairing) {
+                            stopDiscovery(); pairingMode = false;
+                            setStatus("Pairing discovery failed: " + error);
+                            main.postDelayed(retry, 30000L);
+                        } else discoveryExpired();
+                    }
+                });
             }
             @Override public void onServiceLost(NsdServiceInfo service) { }
             @Override public void onServiceFound(NsdServiceInfo service) {
@@ -159,7 +227,11 @@ final class WirelessRecovery {
                                     port = info.getPort();
                                     WirelessPairingReceiver.show(context, port);
                                     setStatus("Local pairing window found. Enter its code in the ColorGoogle notification.");
-                                } else { port = info.getPort(); retries.endpoint(port); evaluate(); }
+                                } else {
+                                    port = info.getPort(); retries.endpoint(port);
+                                    discoveryFailures = 0; main.removeCallbacks(discoveryTimeout);
+                                    evaluate();
+                                }
                             } catch (Exception e) { setStatus("Unable to verify the local ADB address"); }
                         });
                     }
@@ -167,9 +239,24 @@ final class WirelessRecovery {
             }
         };
         discovery = listener;
-        nsd.discoverServices(forPairing ? "_adb-tls-pairing._tcp." : "_adb-tls-connect._tcp.", NsdManager.PROTOCOL_DNS_SD, listener);
+        try {
+            nsd.discoverServices(forPairing ? "_adb-tls-pairing._tcp." : "_adb-tls-connect._tcp.", NsdManager.PROTOCOL_DNS_SD, listener);
+            if (!forPairing) main.postDelayed(discoveryTimeout, 30000L);
+        } catch (RuntimeException e) {
+            if (forPairing) { stopDiscovery(); pairingMode = false; setStatus("Pairing discovery unavailable"); }
+            else main.post(discoveryTimeout);
+        }
+    }
+    private void discoveryExpired() {
+        if (pairingMode || discovery == null || port != 0) return;
+        stopDiscovery();
+        discoveryFailures = Math.min(5, discoveryFailures + 1);
+        setStatus("Local ADB discovery unavailable; will retry");
+        main.removeCallbacks(retry);
+        main.postDelayed(retry, Math.min(300000L, discoveryFailures * 60000L));
     }
     private void stopDiscovery() {
+        main.removeCallbacks(discoveryTimeout);
         NsdManager.DiscoveryListener old = discovery;
         discovery = null; port = 0;
         if (old != null) {
@@ -207,6 +294,7 @@ final class WirelessRecovery {
     }
     private void restore(int connectPort) {
         busy = true; final int token = ++generation;
+        prefs.edit().putLong("lastRecoveryAttempt", System.currentTimeMillis()).apply();
         setStatus("Agent stopped; reactivating automatically…");
         io.execute(() -> {
             String failure = null;
@@ -228,10 +316,13 @@ final class WirelessRecovery {
                     busy = false;
                     if (token != generation) { evaluate(); return; }
                     if (online()) {
-                        prefs.edit().putInt("recoveries", prefs.getInt("recoveries", 0) + 1).apply();
+                        prefs.edit().putInt("recoveries", prefs.getInt("recoveries", 0) + 1)
+                                .putString("lastRecoveryError", "").apply();
                         Log.i(TAG, "RECOVERY_ATTACHED generation=" + token);
                         evaluate();
                     } else {
+                        prefs.edit().putString("lastRecoveryError", result == null ? "No agent attached" : result).apply();
+                        stopDiscovery(); // rediscover the current local endpoint after a failed connection
                         setStatus("Local ADB activation did not complete" + (result == null ? "" : ": " + result));
                         main.postDelayed(retry, Math.max(3000, retries.delay(SystemClock.elapsedRealtime())));
                     }

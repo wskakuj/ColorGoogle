@@ -1463,7 +1463,11 @@ protected void onStop() {
                 wirelessRendering = false;
                 wirelessStatus.setText(result.getString("status", "") + "\n"
                         + (result.getBoolean("paired") ? "Paired locally" : "Not paired")
-                        + " · Successful recoveries: " + result.getInt("recoveries"));
+                        + " · Successful recoveries: " + result.getInt("recoveries")
+                        + "\nWake session: " + result.getString("session", "UNKNOWN")
+                        + " · Losses: " + result.getInt("sessionLosses")
+                        + ("NEEDS_RECONNECT".equals(result.getString("session"))
+                            ? "\nLast loss: " + result.getString("lastSessionError", "") : ""));
             });
         });
     }

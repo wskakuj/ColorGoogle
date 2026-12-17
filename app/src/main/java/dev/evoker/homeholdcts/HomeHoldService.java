@@ -39,10 +39,37 @@ public class HomeHoldService extends Service {
     private volatile boolean useShellLogs;
     private IDesktopSearchAgent adbLogAgent;
     private int adbLogGeneration;
+    private final RecoveryAttempts sessionRetries = new RecoveryAttempts();
+    private final Runnable sessionRetry = () -> connectAdbLogs(false);
+    private final Runnable sessionTimeout = this::checkSessionTimeout;
+
+    private void checkSessionTimeout() {
+        if (running && isEnabled() && logSessionState == WatcherIpc.STATE_CONNECTING) {
+            sessionLost("Verification timed out");
+        }
+    }
+
+    private void sessionLost(String reason) {
+        mainHandler.removeCallbacks(sessionTimeout);
+        setLogSessionState(WatcherIpc.STATE_NEEDS_RECONNECT);
+        WirelessRecovery.get(this).sessionState("NEEDS_RECONNECT", reason);
+        mainHandler.removeCallbacks(sessionRetry);
+        if (running && isEnabled() && WakeLogBridge.agent != null) {
+            mainHandler.postDelayed(sessionRetry,
+                    Math.max(3000L, sessionRetries.delay(SystemClock.elapsedRealtime())));
+        }
+    }
 
     static void adbAgentChanged() {
         HomeHoldService current = instance;
         if (current != null) current.mainHandler.post(() -> current.connectAdbLogs(false));
+    }
+
+    static void adbSessionRetryRequested() {
+        HomeHoldService current = instance;
+        if (current != null) current.mainHandler.post(() -> {
+            if (current.logSessionState != WatcherIpc.STATE_ACTIVE) current.connectAdbLogs(true);
+        });
     }
 
     private void connectAdbLogs(boolean force) {
@@ -52,17 +79,24 @@ public class HomeHoldService extends Service {
         IDesktopSearchAgent next = WakeLogBridge.agent;
         if (!force && next != null && next == adbLogAgent
                 && (logSessionState == WatcherIpc.STATE_ACTIVE || logSessionState == WatcherIpc.STATE_CONNECTING)) return;
+        if (next != adbLogAgent || force) sessionRetries.reset();
+        mainHandler.removeCallbacks(sessionRetry);
+        mainHandler.removeCallbacks(sessionTimeout);
+        if (next != null && !sessionRetries.begin(SystemClock.elapsedRealtime())) {
+            mainHandler.postDelayed(sessionRetry, sessionRetries.delay(SystemClock.elapsedRealtime()));
+            return;
+        }
         final int generation = ++adbLogGeneration;
         adbLogAgent = next;
         reconnectInFlight = false;
         if (next == null) {
             Log.w(TAG, "ADB log agent disconnected; no automatic app-UID fallback");
-            setLogSessionState(WatcherIpc.STATE_NEEDS_RECONNECT);
-            sendStateToClient();
+            sessionLost("Agent disconnected");
             return;
         }
         setLogSessionState(WatcherIpc.STATE_CONNECTING);
-        sendStateToClient();
+        WirelessRecovery.get(this).sessionState("VERIFYING", "");
+        mainHandler.postDelayed(sessionTimeout, 45_000L);
         try {
             next.setWakeListener(new IAdbWakeListener.Stub() {
                 private void dispatch(Runnable action) {
@@ -74,19 +108,23 @@ public class HomeHoldService extends Service {
                 @Override public void onConnected() {
                     dispatch(() -> {
                         Log.i(TAG, "ADB external log source verified");
+                        mainHandler.removeCallbacks(sessionTimeout);
+                        mainHandler.removeCallbacks(sessionRetry);
+                        sessionRetries.reset();
                         setLogSessionState(WatcherIpc.STATE_ACTIVE);
+                        WirelessRecovery.get(HomeHoldService.this).sessionState("ACTIVE", "");
                     });
                 }
                 @Override public void onLine(String line, long eventTime) {
                     dispatch(() -> {
                         long age = SystemClock.elapsedRealtime() - eventTime;
-                        if (age >= 0 && age < 1500) handleTriggerLine(line);
+                        if (logSessionState == WatcherIpc.STATE_ACTIVE && age >= 0 && age < 1500) handleTriggerLine(line);
                     });
                 }
                 @Override public void onDisconnected(String reason) {
                     dispatch(() -> {
                         Log.w(TAG, "ADB log source lost: " + reason);
-                        setLogSessionState(WatcherIpc.STATE_NEEDS_RECONNECT);
+                        sessionLost(reason);
                     });
                 }
             });
@@ -94,8 +132,7 @@ public class HomeHoldService extends Service {
             // while the device is idle. This app-UID line is never a trigger.
             Log.i(TAG, "ADB log listener registered; verifying cross-UID delivery");
         } catch (RemoteException e) {
-            adbLogAgent = null;
-            setLogSessionState(WatcherIpc.STATE_NEEDS_RECONNECT);
+            sessionLost("Listener registration failed");
             Log.e(TAG, "ADB source connection failed", e);
         }
     }
@@ -394,6 +431,8 @@ public class HomeHoldService extends Service {
         WirelessRecovery.get(this).watcherRunning(false);
         if (instance == this) instance = null;
         adbLogGeneration++;
+        mainHandler.removeCallbacks(sessionTimeout);
+        mainHandler.removeCallbacks(sessionRetry);
         if (adbLogAgent != null) {
             try { adbLogAgent.setWakeListener(null); } catch (RemoteException ignored) { }
             adbLogAgent = null;
